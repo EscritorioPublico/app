@@ -753,51 +753,62 @@ document.addEventListener("submit", function (ev) {
 (function () { const p = document.getElementById("login-pass"); if (p) p.type = "password"; })();
 
 // ============================================================
-// Popup de dos opciones del RFC ("Tengo foto de referencia" / "Solo tengo CURP").
+// Popup de opciones del RFC (por defecto: "Tengo foto de referencia" / "Solo tengo CURP" / "RFC genérica").
 // Se abre IGUAL desde Trámites y desde el buscador de Inicio (mismo código).
-// Textos, trámites vinculados y precios se administran en el CRM › Configuración
-// › «🧾 Popup RFC» (se guarda en config.negocio.rfcPopup). Si no hay nada guardado,
-// usa los valores de siempre.
+// Textos, opciones (cards), trámites vinculados y precios se administran en el CRM › Trámites
+// (editor del trámite «Constancia RFC») y se guardan en config.negocio.rfcPopup.opciones.
+// Cada opción = { id del trámite vinculado, emoji, texto del botón }. La primera es la que abre el popup.
+// Si no hay nada guardado, usa las dos opciones de siempre.
 // ============================================================
 function rfcPopupCfg() {
   const c = (typeof db !== "undefined" && db.negocio && db.negocio.rfcPopup) || {};
   const t = (k, d) => (typeof c[k] === "string" ? c[k] : d);
+  let opciones = Array.isArray(c.opciones)
+    ? c.opciones.filter(o => o && o.id).map(o => ({
+        id: String(o.id),
+        emoji: typeof o.emoji === "string" ? o.emoji : "🧾",
+        label: typeof o.label === "string" ? o.label.trim() : "",
+      }))
+    : [];
+  if (opciones.length < 2) {
+    opciones = [
+      { id: c.fotoId || "ydmu9ic", emoji: t("emojiFoto", "📷"), label: t("labelFoto", "Tengo foto de referencia") },
+      { id: c.curpId || "08qd2di", emoji: t("emojiCurp", "🆔"), label: t("labelCurp", "Solo tengo CURP") },
+    ];
+  }
   return {
     enabled: c.enabled !== false,
-    fotoId: c.fotoId || "ydmu9ic",
-    curpId: c.curpId || "08qd2di",
+    fotoId: opciones[0].id,
+    opciones,
     title: t("title", ""),                                   // vacío = título del trámite
     pregunta: t("pregunta", "¿Qué tienes disponible?"),
-    labelFoto: t("labelFoto", "Tengo foto de referencia"),
-    labelCurp: t("labelCurp", "Solo tengo CURP"),
-    emojiFoto: t("emojiFoto", "📷"),
-    emojiCurp: t("emojiCurp", "🆔"),
     nota: t("nota", "Este trámite no te inscribe al SAT; solo recupera y actualiza tus datos."),
   };
 }
-// Devuelve true si abrió el popup de dos opciones para ese trámite; false = abrir el detalle normal.
+// Devuelve true si abrió el popup de opciones para ese trámite; false = abrir el detalle normal.
 window.rfcComboOpen = function (itemId) {
   if (typeof db === "undefined" || !db.servicios) return false;
   const cfg = rfcPopupCfg();
   if (!cfg.enabled || itemId !== cfg.fotoId) return false;
   const find = (id) => { for (const s of db.servicios) { const it = (s.items || []).find(x => x.id === id); if (it) return { sec: s, it }; } return null; };
-  const F = find(cfg.fotoId), C = find(cfg.curpId);
-  if (!F || !C) return false;
-  const showF = true, showC = true;   // siempre las dos opciones, como antes (aunque el trámite esté oculto en la lista)
+  // Siempre se muestran las opciones cuyo trámite existe (aunque esté oculto en la lista)
+  const opts = cfg.opciones.map(o => ({ o, hit: find(o.id) })).filter(x => x.hit);
+  if (opts.length < 2 || opts[0].o.id !== cfg.fotoId) return false;
+  const F = opts[0].hit;
   const precio = (it) => { const p = priceForRole(it); return (p == null || p === "") ? "Cotizar" : "💲" + p; };
-  const btn = (id, emoji, label, it) => `<div class="m-row"><button class="btn btn-primary" id="${id}">${esc(emoji)} ${esc(label)} — ${precio(it)}</button></div>`;
+  const btn = (i, x) => `<div class="m-row"><button class="btn btn-primary" id="rfc-pick-${i}">${esc(x.o.emoji)} ${esc(x.o.label || x.hit.it.title)} — ${precio(x.hit.it)}</button></div>`;
   openModal(`
     <div class="m-ico">${iconHTML(F.it.icon)}</div>
     <h4>${esc(cfg.title || F.it.title)}</h4>
     ${cfg.pregunta ? `<p>${esc(cfg.pregunta)}</p>` : ""}
-    ${showF ? btn("rfc-pick-foto", cfg.emojiFoto, cfg.labelFoto, F.it) : ""}
-    ${showC ? btn("rfc-pick-curp", cfg.emojiCurp, cfg.labelCurp, C.it) : ""}
+    ${opts.map((x, i) => btn(i, x)).join("")}
     ${cfg.nota ? `<div class="m-note">${esc(cfg.nota)}</div>` : ""}
     <div class="m-row"><button class="btn ghost" data-close>Cerrar</button></div>
   `);
-  const bf = document.getElementById("rfc-pick-foto"), bc = document.getElementById("rfc-pick-curp");
-  if (bf) bf.onclick = () => { closeModal(); itemDetailModal(F.sec, F.it, "servicios"); };
-  if (bc) bc.onclick = () => { closeModal(); itemDetailModal(C.sec, C.it, "servicios"); };
+  opts.forEach((x, i) => {
+    const b = document.getElementById("rfc-pick-" + i);
+    if (b) b.onclick = () => { closeModal(); itemDetailModal(x.hit.sec, x.hit.it, "servicios"); };
+  });
   return true;
 };
 // Click en la lista de Trámites (fase de captura, antes del manejador normal)
@@ -1452,6 +1463,56 @@ document.addEventListener("click", function (ev) {
     };
 
     // Paso 1: lee el texto pegado, detecta los campos y los muestra editables.
+    // ----- Cards de ENTRADA (vienen del CRM): el mensaje de ejemplo con marcadores se vuelve un patrón para leer el pedido pegado -----
+    function cfMarkerRegex(text) {
+      const src = cfClean(text);
+      const re = /\{(plataforma|usuario|url|correo|contraseña|perfil|tipo|fecha|motivo)\}/g;
+      const keys = [], parts = []; let last = 0, m;
+      while ((m = re.exec(src))) { parts.push(src.slice(last, m.index)); keys.push(m[1]); last = m.index + m[0].length; }
+      parts.push(src.slice(last));
+      if (!keys.length) return null;
+      const PRE = '[`*_~>\\s]*';
+      let rx = '';
+      parts.forEach((p, i) => {
+        const t = p.replace(/^\s+|\s+$/g, '');
+        const hasNext = i < keys.length;
+        if (t) {
+          rx += PRE + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*') + (hasNext ? '\\s*`?' : '[`*_~\\s]*');
+        } else if (i > 0 && hasNext) rx += '\\s*';
+        if (hasNext) rx += (i === keys.length - 1 && !(parts[i + 1] || '').trim()) ? '([^\\n]+)' : '([^\\n]+?)';
+      });
+      try { return { re: new RegExp(rx, 'i'), keys }; } catch (e) { return null; }
+    }
+    function cfSetFields(prefix, g) {
+      const set = (id, v) => { const el = document.getElementById(prefix + id); if (el && v) el.value = v; };
+      set('CodeFichaPlatform', g.plataforma); set('CodeFichaUsuario', g.usuario); set('CodeFichaUrl', g.url);
+      set('CodeFichaEmail', g.correo); set('CodeFichaPassword', g['contraseña']); set('CodeFichaProfile', g.perfil);
+      if (g.fecha) { const d = g.fecha.match(/([0-9]{1,2})\/([0-9]{1,2})\/([0-9]{2,4})/); set('CodeFichaDate', d ? d[0] : g.fecha); }
+      const typeSel = document.getElementById(prefix + 'CodeFichaType');
+      if (typeSel && g.tipo) { const t = cfNorm(g.tipo); Array.from(typeSel.options).forEach(o => { if (t.indexOf(cfNorm(o.value)) > -1) typeSel.value = o.value; }); }
+      const motSel = document.getElementById(prefix + 'CodeFichaMotivo'), motOtro = document.getElementById(prefix + 'CodeFichaMotivoOtro');
+      if (motSel && g.motivo) {
+        const t = cfNorm(g.motivo), hit = Array.from(motSel.options).find(o => cfNorm(o.value) === t);
+        if (hit) motSel.value = hit.value; else { motSel.value = 'Otro'; if (motOtro) motOtro.value = g.motivo; }
+      }
+    }
+    function cfApplyInputCards(raw, prefix) {
+      try {
+        const kind = cfOutcomeState[prefix] || 'entrega', other = kind === 'falla' ? 'entrega' : 'falla';
+        const inp = cfLoadCards().inputs || {};
+        const text = cfClean(raw);
+        const cards = (inp[kind] || []).concat(inp[other] || []);
+        for (const c of cards) {
+          const p = cfMarkerRegex(c.text); if (!p) continue;
+          const m = text.match(p.re); if (!m) continue;
+          const got = {};
+          p.keys.forEach((k, i) => { const v = (m[i + 1] || '').replace(/^[`*\s]+|[`*\s]+$/g, ''); if (v && got[k] == null) got[k] = v; });
+          cfSetFields(prefix, got);
+          return c;
+        }
+      } catch (e) { /* la lectura con entradas nunca debe romper el generador */ }
+      return null;
+    }
     window.extractCodeFicha = function (prefix) {
       const raw = (document.getElementById(prefix + 'CodeFichaInput') || {}).value || '';
       if (!raw.trim()) { if (typeof toast === 'function') toast('Pega primero el texto del pedido', { type: 'error' }); return; }
@@ -1469,6 +1530,7 @@ document.addEventListener("click", function (ev) {
       if (passwordEl) passwordEl.value = cfDetectPassword(raw);
       if (profileEl) profileEl.value = cfDetectProfile(raw);
       if (dateEl) dateEl.value = cfDetectDateRaw(raw);
+      cfApplyInputCards(raw, prefix);
       const fieldsBox = document.getElementById(prefix + 'CodeFichaFields');
       if (fieldsBox) fieldsBox.style.display = 'block';
       window.buildCodeFicha(prefix);
